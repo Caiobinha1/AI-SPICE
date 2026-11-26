@@ -20,9 +20,10 @@ Also provides 3 distinct automatic `.asc` layout engines (`compile_netlist_to_as
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 import os
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .asc_compiler import (
     SYMBOL_PIN_OFFSETS,
@@ -693,6 +694,29 @@ def _is_power_node(node: str) -> bool:
     )
 
 
+_WireVertex = Tuple[int, int, int]
+
+
+def _schematic_wire_graph(
+    sch: SchematicBuilder, terminals: Set[Point],
+) -> Dict[_WireVertex, Set[_WireVertex]]:
+    """Represent unmarked crossings as separate horizontal and vertical vertices."""
+    join_points = terminals | {(w.x1, w.y1) for w in sch.wires} | {(w.x2, w.y2) for w in sch.wires}
+    graph: Dict[_WireVertex, Set[_WireVertex]] = {(x, y, 0): set() for x, y in sorted(terminals)}
+    for wire in sch.wires:
+        if wire.y1 == wire.y2:
+            points = [(x, wire.y1) for x in range(min(wire.x1, wire.x2), max(wire.x1, wire.x2) + 16, 16)]
+            axis = 1
+        else:
+            points = [(wire.x1, y) for y in range(min(wire.y1, wire.y2), max(wire.y1, wire.y2) + 16, 16)]
+            axis = 2
+        nodes = [(x, y, 0 if (x, y) in join_points else axis) for x, y in points]
+        for start, end in zip(nodes, nodes[1:]):
+            graph.setdefault(start, set()).add(end)
+            graph.setdefault(end, set()).add(start)
+    return graph
+
+
 def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
     """
     Connect all non-power signal nets (`net not in ('0', 'GND')` and not `_is_power_node(net)`)
@@ -709,30 +733,11 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
     """
     sch.sanitize_visual_layout()
 
-    # 1. Build initial connectivity clusters to know which net owns each existing wire/pin/flag
-    adj: Dict[Point, Set[Point]] = {}
-
-    def _add_edge(a: Point, b: Point) -> None:
-        adj.setdefault(a, set()).add(b)
-        adj.setdefault(b, set()).add(a)
-
-    for w in sch.wires:
-        if w.x1 == w.x2:
-            y_lo, y_hi = min(w.y1, w.y2), max(w.y1, w.y2)
-            pts = [(w.x1, y) for y in range(y_lo, y_hi + 16, 16)]
-        else:
-            x_lo, x_hi = min(w.x1, w.x2), max(w.x1, w.x2)
-            pts = [(x, w.y1) for x in range(x_lo, x_hi + 16, 16)]
-        for i in range(len(pts) - 1):
-            _add_edge(pts[i], pts[i + 1])
-
     pin_pts: Set[Point] = set()
     body_boxes: List[Tuple[int, int, int, int, Set[Point]]] = []
     for comp in sch.components.values():
         c_pins = set(comp.unique_pin_points())
         pin_pts.update(c_pins)
-        for p in c_pins:
-            adj.setdefault(p, set())
         # Protective bounding box around component symbol & right-side text labels
         sym_l = comp.symbol_type.lower()
         if "opamp" in sym_l or "lt1360" in sym_l:
@@ -744,44 +749,56 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
                 bx1, by1, bx2, by2 = comp.x, comp.y, comp.x + 112, comp.y + 96
         elif comp.orientation == "R90":
             bx1, by1, bx2, by2 = comp.x - 96, comp.y - 16, comp.x + 16, comp.y + 48
+        elif sym_l == "cap" and comp.orientation == "R270":
+            bx1, by1, bx2, by2 = comp.x - 32, comp.y - 48, comp.x + 80, comp.y + 16
         else:
             bx1, by1, bx2, by2 = comp.x - 16, comp.y, comp.x + 96, comp.y + 96
         body_boxes.append((bx1, by1, bx2, by2, c_pins))
 
     for fl in sch.flags:
-        adj.setdefault((fl.x, fl.y), set())
         if _is_power_node(fl.net_name):
             body_boxes.append((fl.x - 16, fl.y - 32, fl.x + 80, fl.y + 8, {(fl.x, fl.y)}))
 
     # Connected components BFS
-    visited: Set[Point] = set()
+    visited: Set[_WireVertex] = set()
     point_to_net: Dict[Point, str] = {}
+    crossed_points: Set[Point] = set()
+    island_by_point: Dict[Point, _WireVertex] = {}
     horiz_segs: List[Tuple[int, int, int, str]] = []  # (y, x_min, x_max, net)
     vert_segs: List[Tuple[int, int, int, str]] = []   # (x, y_min, y_max, net)
 
+    def _record_wire_occupancy(point: Point, net: str) -> None:
+        owner = point_to_net.setdefault(point, net)
+        if owner != net:
+            crossed_points.add(point)
+
     flag_at_pt: Dict[Point, str] = {(fl.x, fl.y): fl.net_name for fl in sch.flags}
+    adj = _schematic_wire_graph(sch, pin_pts | flag_at_pt.keys())
     anon_idx = 0
-    for start_pt in list(adj.keys()):
-        if start_pt in visited:
+    for start in adj:
+        if start in visited:
             continue
-        comp_pts: Set[Point] = set()
-        queue = [start_pt]
-        visited.add(start_pt)
+        vertices: Set[_WireVertex] = set()
+        queue = [start]
+        visited.add(start)
         net_label: Optional[str] = None
         while queue:
             cur = queue.pop()
-            comp_pts.add(cur)
-            if cur in flag_at_pt:
-                net_label = flag_at_pt[cur]
-            for nxt in adj.get(cur, ()):
+            vertices.add(cur)
+            x, y, axis = cur
+            if axis == 0 and (x, y) in flag_at_pt:
+                net_label = flag_at_pt[x, y]
+            for nxt in adj[cur]:
                 if nxt not in visited:
                     visited.add(nxt)
                     queue.append(nxt)
         if net_label is None:
             anon_idx += 1
             net_label = f"__ANON_{anon_idx}"
-        for pt in comp_pts:
-            point_to_net[pt] = net_label
+        for x, y, axis in vertices:
+            _record_wire_occupancy((x, y), net_label)
+            if axis == 0:
+                island_by_point[x, y] = start
 
     for w in sch.wires:
         wnet = point_to_net.get((w.x1, w.y1), "")
@@ -813,7 +830,7 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
         # Endpoint check: endpoints must not lie on any wire/pin of another net
         for ep in (p1, p2):
             owner = point_to_net.get(ep)
-            if owner is not None and owner != net:
+            if ep in crossed_points or (owner is not None and owner != net):
                 return (False, 999999)
 
         penalty = abs(x2 - x1) + abs(y2 - y1)
@@ -837,7 +854,7 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
                             return (False, 999999)
                 # High penalty for perpendicular wire crossover so global feedback loops route cleanly around stages
                 p_owner = point_to_net.get(pt)
-                if p_owner is not None and p_owner != net:
+                if pt in crossed_points or (p_owner is not None and p_owner != net):
                     penalty += 1400
         else:
             x = x1
@@ -855,7 +872,7 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
                         if bx1 < x < bx2 and by1 < y < by2 and pt not in c_pins:
                             return (False, 999999)
                 p_owner = point_to_net.get(pt)
-                if p_owner is not None and p_owner != net:
+                if pt in crossed_points or (p_owner is not None and p_owner != net):
                     penalty += 1400
 
         return (True, penalty)
@@ -872,12 +889,12 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
                 x_lo, x_hi = min(a[0], b[0]), max(a[0], b[0])
                 horiz_segs.append((a[1], x_lo, x_hi, net))
                 for x in range(x_lo, x_hi + 16, 16):
-                    point_to_net[(x, a[1])] = net
+                    _record_wire_occupancy((x, a[1]), net)
             else:
                 y_lo, y_hi = min(a[1], b[1]), max(a[1], b[1])
                 vert_segs.append((a[0], y_lo, y_hi, net))
                 for y in range(y_lo, y_hi + 16, 16):
-                    point_to_net[(a[0], y)] = net
+                    _record_wire_occupancy((a[0], y), net)
 
     def _find_ortho_route(p1: Point, p2: Point, net: str, track_idx: int) -> Optional[List[Point]]:
         x1, y1 = p1
@@ -1008,18 +1025,27 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
     for track_idx, (net_name, fl_list) in enumerate(sorted(flags_by_net.items(), key=_net_span)):
         if len(fl_list) < 2:
             continue
-        # Order flags left-to-right, top-to-bottom
         fl_sorted = sorted(fl_list, key=lambda f: (f.x, f.y))
-        all_connected = True
-        for i in range(len(fl_sorted) - 1):
-            p1 = (fl_sorted[i].x, fl_sorted[i].y)
-            p2 = (fl_sorted[i + 1].x, fl_sorted[i + 1].y)
+        sites = list(dict.fromkeys((f.x, f.y) for f in fl_sorted))
+        islands = {pt: island_by_point[pt] for pt in sites}
+        # Reuse existing branches. Try shorter joins first and skip any pair
+        # whose endpoints are already connected by wires.
+        pairs = sorted(combinations(sites, 2), key=lambda pair: (
+            abs(pair[0][0] - pair[1][0]) + abs(pair[0][1] - pair[1][1]), pair,
+        ))
+        island_count = len(set(islands.values()))
+        for p1, p2 in pairs:
+            if island_count == 1:
+                break
+            first, second = islands[p1], islands[p2]
+            if first == second:
+                continue
             route = _find_ortho_route(p1, p2, net_name, track_idx)
             if route is not None:
                 _commit_path(route, net_name)
-            else:
-                all_connected = False
-        if all_connected:
+                islands = {pt: first if island == second else island for pt, island in islands.items()}
+                island_count -= 1
+        if island_count == 1:
             wired_count += 1
             # Keep only ONE flag label on this continuous wired signal net (preferring the midpoint/load pin
             # rather than the left-most coupling cap pin so labels never crowd R90 capacitors!)
@@ -1029,6 +1055,41 @@ def wire_signal_nets_on_schematic(sch: SchematicBuilder) -> int:
                     sch.flags.remove(extra_fl)
 
     return wired_count
+
+
+def _simplify_generated_wires(sch: SchematicBuilder) -> None:
+    """Trim unused branches and merge collinear strokes while keeping LTspice junctions."""
+    terminals = {pt for c in sch.components.values() for pt in c.unique_pin_points()}
+    terminals.update((f.x, f.y) for f in sch.flags)
+    graph = _schematic_wire_graph(sch, terminals)
+
+    leaves = [node for node, edges in graph.items() if len(edges) == 1 and node[:2] not in terminals]
+    while leaves:
+        node = leaves.pop()
+        for neighbor in graph.pop(node):
+            edges = graph[neighbor]
+            edges.remove(node)
+            if len(edges) == 1 and neighbor[:2] not in terminals:
+                leaves.append(neighbor)
+
+    def ends_stroke(node: _WireVertex) -> bool:
+        neighbors = graph[node]
+        if len(neighbors) != 2 or node[:2] in terminals:
+            return True
+        first, last = neighbors
+        return first[0] != last[0] and first[1] != last[1]
+
+    sch.wires.clear()
+    for start in sorted(graph):
+        if not ends_stroke(start):
+            continue
+        for end in sorted(graph[start]):
+            previous = start
+            while not ends_stroke(end):
+                following = next(iter(graph[end] - {previous}))
+                previous, end = end, following
+            if start < end:
+                sch.add_wire(start[0], start[1], end[0], end[1])
 
 
 def compile_netlist_to_asc(
@@ -1133,7 +1194,11 @@ def _find_series_diode_chain(diodes: List[SpiceNetlistComponent]) -> Optional[Li
     return chain
 
 
-def _group_into_functional_columns(comps: List[SpiceNetlistComponent]) -> List[List[SpiceNetlistComponent]]:
+def _group_into_functional_columns(
+    comps: List[SpiceNetlistComponent],
+    *,
+    compact_followers: bool = False,
+) -> List[List[SpiceNetlistComponent]]:
     """
     Partition netlist components into logical left-to-right functional stage columns:
     1. Signal/control stimulus (`VIN`, `VAUDIO`, `VCTRL`) + input conditioning/coupling/filter chain.
@@ -1279,6 +1344,18 @@ def _group_into_functional_columns(comps: List[SpiceNetlistComponent]) -> List[L
     for op in opamps:
         used.add(op.inst_name)
         in_p, in_m, _, _, out_n = op.nodes
+        if compact_followers and in_m == out_n:
+            input_taps = {
+                n for c in comps if c.inst_name in used and c.prefix == "R" and in_p in c.nodes
+                for n in c.nodes if n not in ("0", in_p, out_n) and not _is_power_node(n)
+            }
+            feedback_caps = [
+                c for c in comps if c.inst_name not in used and c.prefix == "C"
+                and out_n in c.nodes and input_taps.intersection(c.nodes)
+            ]
+            used.update(c.inst_name for c in feedback_caps)
+            columns.append([op, *feedback_caps])
+            continue
         fb_col: List[SpiceNetlistComponent] = [op]
         direct_fb = [
             c for c in comps
@@ -1617,6 +1694,139 @@ def _group_into_functional_columns(comps: List[SpiceNetlistComponent]) -> List[L
     return columns
 
 
+def _place_opamp(sch: SchematicBuilder, op: SpiceNetlistComponent, x: int, y: int) -> PlacedComponent:
+    name = op.inst_name[1:] if op.inst_name.upper().startswith("XU") else op.inst_name
+    symbol = op.symbol_type.lower()
+    universal = symbol.endswith("universalopamp2")
+    placed = sch.add_component(
+        name, op.symbol_type, x=x, y=y, value="" if universal else op.value,
+        prefix="X", allow_custom_symbol=True,
+    )
+    if not universal and not symbol.endswith("opamp2") and op.value.lower() != "universalopamp2":
+        placed.extra_attrs["SpiceModel"] = f"{op.value}.lib"
+        placed.extra_attrs["Value2"] = op.value
+    return placed
+
+
+def _place_horizontal_capacitor(
+    sch: SchematicBuilder, capacitor: SpiceNetlistComponent, left_node: str, right_x: int, row: int,
+) -> PlacedComponent:
+    # Parameters such as IC are defined relative to the first netlist node.
+    pin_one_on_left = bool(capacitor.spice_line) and capacitor.nodes[0] == left_node
+    orientation = "R270" if pin_one_on_left else "R90"
+    x, y = (right_x - 64, row + 16) if pin_one_on_left else (right_x, row - 16)
+    return sch.add_component(
+        capacitor.inst_name, capacitor.symbol_type, x=x, y=y, value=capacitor.value,
+        orientation=orientation, spice_line=capacitor.spice_line,
+    )
+
+
+def _layout_three_section_cr_feedback(
+    proj: SpiceNetlistProject,
+    comps: List[SpiceNetlistComponent],
+) -> Optional[SchematicBuilder]:
+    """Lay out a standalone inverting phase-shift oscillator by node connectivity."""
+    if len(comps) != 10:
+        return None
+    opamps = [c for c in comps if c.prefix == "X" and len(c.nodes) == 5 and c.nodes[0] == "0"]
+    if len(opamps) != 1:
+        return None
+    op = opamps[0]
+    _, inv, positive, negative, output = op.nodes
+    if len({"0", inv, positive, negative, output}) != 5:
+        return None
+
+    def unique_part(prefix: str, nodes: Set[str]) -> Optional[SpiceNetlistComponent]:
+        matches = [c for c in comps if c.prefix == prefix and set(c.nodes) == nodes]
+        return matches[0] if len(matches) == 1 else None
+
+    feedback = unique_part("R", {output, inv})
+    supplies = [unique_part("V", {rail, "0"}) for rail in (positive, negative)]
+    if feedback is None or any(c is None or c.nodes[1] != "0" or not _is_dc_power_supply(c) for c in supplies):
+        return None
+
+    used = {op.inst_name, feedback.inst_name, *(c.inst_name for c in supplies)}
+    nodes_on_loop = {"0", inv, positive, negative, output}
+    sections: List[Tuple[SpiceNetlistComponent, SpiceNetlistComponent, str]] = []
+    source = output
+    for return_node in ("0", "0", inv):
+        capacitors = [c for c in comps if c.prefix == "C" and c.inst_name not in used and source in c.nodes]
+        if len(capacitors) != 1:
+            return None
+        capacitor = capacitors[0]
+        tap = capacitor.nodes[1] if capacitor.nodes[0] == source else capacitor.nodes[0]
+        resistor = unique_part("R", {tap, return_node})
+        if tap in nodes_on_loop or resistor is None or resistor.inst_name in used:
+            return None
+        sections.append((capacitor, resistor, tap))
+        used.update((capacitor.inst_name, resistor.inst_name))
+        nodes_on_loop.add(tap)
+        source = tap
+    if len(used) != len(comps):
+        return None
+
+    sch = SchematicBuilder(width=960, height=640)
+    op_origin_y = 192 if op.symbol_type.lower().endswith("\\opamp2") else 256
+    amp = _place_opamp(sch, op, x=800, y=op_origin_y)
+    inv_pin = amp.pin("2")
+    row = inv_pin[1]
+    caps: List[PlacedComponent] = []
+    left_node = output
+    for i, (capacitor, _, tap) in enumerate(sections):
+        caps.append(_place_horizontal_capacitor(sch, capacitor, left_node, 192 + i * 160, row))
+        left_node = tap
+    for (_, resistor, tap), cap, next_cap in zip(sections, caps, caps[1:]):
+        left, right = cap.pin("right"), next_cap.pin("left")
+        junction = ((left[0] + right[0]) // 32 * 16, row)
+        shunt = sch.add_component(resistor.inst_name, resistor.symbol_type, x=junction[0] - 16, y=row + 112,
+                                  value=resistor.value, spice_line=resistor.spice_line)
+        sch.connect_points(left, junction)
+        sch.connect_points(junction, right)
+        sch.connect_points(junction, shunt.pin("top"))
+        sch.add_flag(junction, tap)
+        sch.ground_pin(shunt.pin("bot"))
+
+    _, resistor, tap = sections[-1]
+    rin = sch.add_component(resistor.inst_name, resistor.symbol_type, x=688, y=row - 16, value=resistor.value,
+                            orientation="R90", spice_line=resistor.spice_line)
+    sch.connect_points(caps[-1].pin("right"), rin.pin("left"))
+    sch.add_flag((544, row), tap)
+
+    summing = (720, row)
+    out_pin = amp.pin("5")
+    out_tap = (928, out_pin[1])
+    sch.connect_points(rin.pin("right"), summing)
+    sch.connect_points(summing, inv_pin)
+    sch.add_flag(summing, inv)
+    sch.connect_points(out_pin, out_tap)
+
+    rf = sch.add_component(feedback.inst_name, feedback.symbol_type, x=912, y=112, value=feedback.value,
+                           orientation="R90", spice_line=feedback.spice_line)
+    sch.connect_points(summing, rf.pin("left"), vh_order="VH")
+    sch.connect_points(out_tap, rf.pin("right"), vh_order="VH")
+    outer_tap = (992, out_pin[1])
+    sch.connect_points(out_tap, outer_tap)
+    sch.add_flag((960, out_pin[1]), output)
+    return_corner = (caps[0].pin("left")[0], 64)
+    sch.connect_points(outer_tap, return_corner, vh_order="VH")
+    sch.connect_points(return_corner, caps[0].pin("left"))
+
+    non_inverting = amp.pin("1")
+    ground = (non_inverting[0] - 32, non_inverting[1] + 48)
+    sch.connect_points(non_inverting, ground)
+    sch.add_flag(ground, "0")
+    sch.power_pin(amp.pin("3"), positive)
+    sch.power_pin(amp.pin("4"), negative, stub_dy=32)
+    for i, supply in enumerate(supplies):
+        source = sch.add_component(supply.inst_name, supply.symbol_type, x=1136, y=128 + 208 * i,
+                                   value=supply.value, spice_line=supply.spice_line)
+        sch.power_pin(source.pin("top"), supply.nodes[0])
+        sch.ground_pin(source.pin("bot"))
+    for directive in proj.directives:
+        sch.add_directive(directive)
+    return sch
+
+
 def _layout_style_a_textbook_wired(
     proj: SpiceNetlistProject,
     comps: List[SpiceNetlistComponent],
@@ -1627,8 +1837,14 @@ def _layout_style_a_textbook_wired(
     between components and stages, keeping ONLY power rails (`VCC`, `VEE`, `VDD`, `VSS`) and
     Ground (`0`) on wireless flags.
     """
-    columns = _group_into_functional_columns(comps)
-    sch = SchematicBuilder(width=max(1600, 288 * (len(columns) + 2)), height=1280)
+    oscillator = _layout_three_section_cr_feedback(proj, comps)
+    if oscillator is not None:
+        if output_asc_path:
+            oscillator.save(output_asc_path)
+        return oscillator
+
+    columns = _group_into_functional_columns(comps, compact_followers=True)
+    sch = SchematicBuilder(width=960, height=640)
 
     node_degree: Dict[str, int] = {}
     for c in comps:
@@ -1658,15 +1874,9 @@ def _layout_style_a_textbook_wired(
             if power_bank_x is None:
                 power_bank_x = col_x + 32
             bx_start = power_bank_x
-            by_base = 176 + power_bank_idx * 368
+            by_base = 176 + power_bank_idx * 208
             vs = col[0]
             rail_name = vs.nodes[0] if vs.nodes[1] == "0" else vs.nodes[1]
-            sch.add_directive(
-                f"=== ALIMENTACAO E DESACOPLAMENTO ({rail_name}) ===",
-                x=bx_start,
-                y=by_base - 96,
-                is_comment=True,
-            )
             rail_y = by_base - 48
             rail_xs: List[int] = []
             for idx_p, pc in enumerate(col):
@@ -1700,29 +1910,35 @@ def _layout_style_a_textbook_wired(
         # Case 3: Op-Amp Stage (`XU1` + structured feedback divider & compensation sub-columns below)
         if col[0].prefix == "X" and len(col[0].nodes) == 5:
             op_c = col[0]
-            op_name = op_c.inst_name[1:] if op_c.inst_name.upper().startswith("XU") else op_c.inst_name
-            sch.add_directive(f"=== ESTAGIO AMP-OP ({op_name}) ===", x=col_x, y=48, is_comment=True)
             is_opamp2 = op_c.symbol_type.lower().endswith("opamp2") and not op_c.symbol_type.lower().endswith("universalopamp2")
-            op_y = 128 if is_opamp2 else 192
-            op_p = sch.add_component(
-                op_name,
-                op_c.symbol_type,
-                x=col_x + 144,
-                y=op_y,
-                value="" if op_c.symbol_type.lower().endswith("universalopamp2") else op_c.value,
-                prefix="X",
-                allow_custom_symbol=True,
-            )
-            if not is_opamp2 and op_c.value.lower() != "universalopamp2":
-                op_p.extra_attrs["SpiceModel"] = f"{op_c.value}.lib"
-                op_p.extra_attrs["Value2"] = op_c.value
-
             in_p, in_m, v_pos, v_neg, out_n = op_c.nodes
+            is_follower = in_m == out_n
+            op_x = col_x + (80 if is_follower else 144)
+            op_y = 128 if is_opamp2 else 192
+            if is_follower:
+                op_y = net_y_hint.get(in_p, 208) - (80 if is_opamp2 else 16)
+            op_p = _place_opamp(sch, op_c, x=op_x, y=op_y)
+
             sch.add_flag(op_p.pin("1"), in_p, stub_dx=-48, stub_dy=0)
             sch.add_flag(op_p.pin("2"), in_m, stub_dx=-48, stub_dy=0)
             sch.power_pin(op_p.pin("3"), v_pos, stub_dy=-48, stub_dx=32)
             sch.power_pin(op_p.pin("4"), v_neg, stub_dy=48, stub_dx=32)
             sch.add_flag(op_p.pin("5"), out_n, stub_dx=48, stub_dy=0)
+            net_y_hint[out_n] = op_p.pin("5")[1]
+
+            if is_follower:
+                feedback_y = 80
+                for cap in col[1:]:
+                    tap = next(n for n in cap.nodes if n != out_n)
+                    tap_x = max((f.x for f in sch.flags if f.net_name == tap), default=op_x - 160)
+                    right_x = ((tap_x + op_x) // 32) * 16 + 32
+                    feedback = _place_horizontal_capacitor(sch, cap, tap, right_x, feedback_y + 16)
+                    sch.add_flag(feedback.pin("left"), tap, stub_dx=-32)
+                    sch.add_flag(feedback.pin("right"), out_n, stub_dx=32)
+                    feedback_y += 112
+                col_x += 224
+                _mark_visited(col)
+                continue
 
             fb_passives = list(col[1:])
             gnd_r = [c for c in fb_passives if c.prefix == "R" and "0" in c.nodes]
@@ -1962,7 +2178,7 @@ def _layout_style_a_textbook_wired(
                 sch.ground_pin(cb_p.pin("bot"), stub_dy=32)
                 col_x += 256
             else:
-                col_x += 224
+                col_x += 176
             _mark_visited(col)
             continue
 
@@ -2022,9 +2238,9 @@ def _layout_style_a_textbook_wired(
                     ce_p = sch.add_component(ce_c.inst_name, "cap", x=col_x + rx_off + 96, y=416, value=ce_c.value, orientation="R0", spice_line=ce_c.spice_line)
                     sch.add_wire(re1_p.pin("top")[0], 416, ce_p.pin("top")[0], 416)
                     sch.ground_pin(ce_p.pin("bot"), stub_dy=32)
-                    col_x += 304
+                    col_x += 272
                 else:
-                    col_x += 256
+                    col_x += 208
             elif len(re_items) >= 2:
                 re1_c, re2_c = re_items[0], re_items[1]
                 re1_p = sch.add_component(re1_c.inst_name, "res", x=col_x + rx_off, y=384, value=re1_c.value, spice_line=re1_c.spice_line)
@@ -2044,12 +2260,12 @@ def _layout_style_a_textbook_wired(
                     ce_p = sch.add_component(ce_c.inst_name, "cap", x=col_x + rx_off + 96, y=576, value=ce_c.value, orientation="R0", spice_line=ce_c.spice_line)
                     sch.add_wire(re2_p.pin("top")[0], 576, ce_p.pin("top")[0], 576)
                     sch.ground_pin(ce_p.pin("bot"), stub_dy=32)
-                    col_x += 304
+                    col_x += 272
                 else:
-                    col_x += 256
+                    col_x += 208
             else:
                 sch.ground_pin(q_placed.pin("E"), stub_dy=32) if e_node == "0" else sch.add_flag(q_placed.pin("E"), e_node, stub_dy=32, stub_dx=32)
-                col_x += 256
+                col_x += 208
             _mark_visited(col)
             continue
 
@@ -2100,7 +2316,7 @@ def _layout_style_a_textbook_wired(
             sch.add_flag(cp.pin("right"), right_net, stub_dx=32, stub_dy=0)
             net_y_hint[right_net] = y_ser + 16
             net_y_hint[left_net] = y_ser + 16
-            col_x += 224
+            col_x += 160 if c.prefix == "C" else 192
         else:
             # Ensure ground is always at the bottom (`n1 == "0"`) for shunt passives
             if c.nodes[0] == "0" and c.nodes[1] != "0" and c.prefix in ("R", "C", "L"):
@@ -2109,6 +2325,7 @@ def _layout_style_a_textbook_wired(
                 n0, n1 = c.nodes[0], c.nodes[1]
 
             hint_y = net_y_hint.get(n0)
+            cap_branch = c.prefix == "C" and n1 == "0" and hint_y is not None and not _is_power_node(n0)
             if c.prefix == "V":
                 # Lookahead if VIN drives CIN which connects to Base (288) or Emitter (368)
                 cin_cand = [cp for cp in comps if cp.prefix == "C" and n0 in cp.nodes]
@@ -2126,14 +2343,14 @@ def _layout_style_a_textbook_wired(
                 else:
                     y_shunt = 272
                     net_y_hint[n0] = 288
+            elif cap_branch:
+                y_shunt = hint_y + 112
             elif hint_y == 224:
                 y_shunt = 208  # Aligns RLOAD top pin at 208 + 16 = 224 (Collector line!)
             elif hint_y == 368:
                 y_shunt = 352  # Aligns RLOAD top pin at 352 + 16 = 368 (Emitter line!)
             elif hint_y == 288:
                 y_shunt = 272  # Aligns shunt top pin at 272 + 16 = 288
-            elif c.prefix == "C" and n1 == "0" and hint_y == 528:
-                y_shunt = 560  # Aligns C_BYPASS top riser (-32) directly with E2_MID at y=528!
             else:
                 y_shunt = 288
 
@@ -2148,11 +2365,15 @@ def _layout_style_a_textbook_wired(
                 prefix="X" if c.prefix == "X" else None,
             )
             if c.prefix == "V" and n0 != "0":
-                sch.add_flag(p.pin("top"), n0, stub_dx=32, stub_dy=0)
+                sch.add_flag(p.pin("top"), n0)
+            elif cap_branch:
+                tap = (p.pin("top")[0], hint_y)
+                sch.connect_points(p.pin("top"), tap)
+                sch.add_flag(tap, n0)
             else:
                 sch.power_pin(p.pin("top"), n0, stub_dy=-32, stub_dx=32) if n0 != "0" else sch.ground_pin(p.pin("top"), stub_dy=-32)
             sch.ground_pin(p.pin("bot"), stub_dy=32) if n1 == "0" else sch.add_flag(p.pin("bot"), n1, stub_dy=32, stub_dx=32)
-            col_x += 208
+            col_x += 160
         _mark_visited(col)
 
     # Wire all non-power signal nets orthogonally across stages!
@@ -2161,10 +2382,10 @@ def _layout_style_a_textbook_wired(
     for d in proj.directives:
         sch.add_directive(d)
 
+    sch.sanitize_visual_layout()
+    _simplify_generated_wires(sch)
     if output_asc_path:
-        sch.save(output_asc_path, auto_sanitize=True)
-    else:
-        sch.sanitize_visual_layout()
+        sch.save(output_asc_path, auto_sanitize=False)
     return sch
 
 

@@ -63,6 +63,7 @@ SYMBOL_PIN_OFFSETS: Dict[Tuple[str, str], Dict[str, Point]] = {
     # Capacitor
     ("cap", "R0"): {"1": (16, 0), "2": (16, 64), "top": (16, 0), "bot": (16, 64)},
     ("cap", "R90"): {"1": (0, 16), "2": (-64, 16), "right": (0, 16), "left": (-64, 16)},
+    ("cap", "R270"): {"1": (0, -16), "2": (64, -16), "left": (0, -16), "right": (64, -16)},
     # Inductor
     ("ind", "R0"): {"1": (16, 16), "2": (16, 96), "top": (16, 16), "bot": (16, 96)},
     ("ind", "R90"): {"1": (-16, 16), "2": (-96, 16), "right": (-16, 16), "left": (-96, 16)},
@@ -460,7 +461,8 @@ class SchematicBuilder:
             if fl.net_name == "0":
                 continue
             for w in list(self.wires):
-                if w.y1 == w.y2 == fl.y and ((w.x2 == fl.x and w.x1 < w.x2) or (w.x1 == fl.x and w.x2 < w.x1)):
+                if (w.y1 == w.y2 == fl.y and 0 < abs(w.x2 - w.x1) <= 48
+                        and fl.x == max(w.x1, w.x2)):
                     pin_x = min(w.x1, w.x2)
                     pin_y = w.y1
                     pdir = self._classify_pin_at((pin_x, pin_y))
@@ -606,6 +608,9 @@ class SchematicBuilder:
                 elif comp.orientation == "R90" and comp.symbol_type == "cap":
                     lines.append("WINDOW 0 0 32 VBottom 2")
                     lines.append("WINDOW 3 32 32 VTop 2")
+                elif comp.orientation == "R270" and comp.symbol_type == "cap":
+                    lines.append("WINDOW 0 32 32 VTop 2")
+                    lines.append("WINDOW 3 0 32 VBottom 2")
                 elif comp.symbol_type == "voltage":
                     lines.append("WINDOW 3 24 96 Left 2")
             lines.append(f"SYMATTR InstName {comp.inst_name}")
